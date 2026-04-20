@@ -1,0 +1,25 @@
+# Internal service for Paperclip. ClusterIP only - there is intentionally
+# no Ingress for v1. Human access is via:
+#
+#   kubectl --context simpligov-dev-aks -n simplidev port-forward svc/paperclip 3100:80
+#
+# In-cluster callers reach Paperclip at:
+#   http://paperclip.simplidev.svc.cluster.local
+#
+# (Port 80 -> targetPort 3100 to match Paperclip's default listen port.)
+apiVersion: v1
+kind: Service
+metadata:
+  name: paperclip
+  namespace: simplidev
+  labels:
+    app: paperclip
+spec:
+  type: ClusterIP
+  selector:
+    app: paperclip
+  ports:
+    - name: http
+      port: 80
+      targetPort: 3100
+      protocol: TCP

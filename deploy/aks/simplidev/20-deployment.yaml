@@ -1,0 +1,134 @@
+# Paperclip Deployment for SimpliDev (simpligov-dev-aks / simplidev ns).
+#
+# Single replica, persistent /paperclip on RWO PVC, strategy: Recreate
+# (only one pod can mount the PVC at a time). All env wiring comes from
+# in-cluster Secrets/ConfigMap created in earlier tickets:
+#
+#   - paperclip-db        (SID-1393): provides DATABASE_URL
+#   - paperclip-secrets   (SID-1395): provides BETTER_AUTH_SECRET, PAPERCLIP_AGENT_JWT_SECRET
+#   - paperclip-llm-config (SID-1396): provides OPENAI_* and ANTHROPIC_* env
+#
+# Probe Host header: kubelet sends the pod IP as Host by default, which
+# Paperclip's privateHostnameGuard middleware rejects with 403. Setting
+# Host: localhost on probes lets them pass while keeping the guard active
+# against bogus hosts. Verified during SID-1395 smoke pod.
+#
+# Image is pulled from Azure Container Registry via the AKS managed
+# identity (no imagePullSecret needed - matches mission-control in same ns).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: paperclip
+  namespace: simplidev
+  labels:
+    app: paperclip
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: paperclip
+  template:
+    metadata:
+      labels:
+        app: paperclip
+    spec:
+      initContainers:
+        - name: init-paperclip-perms
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - "chown -R 1000:1000 /paperclip && chmod 700 /paperclip"
+          volumeMounts:
+            - name: paperclip-data
+              mountPath: /paperclip
+      containers:
+        - name: paperclip
+          image: simplidevacr.azurecr.io/paperclip:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 3100
+          env:
+            # PAPERCLIP_HOME is the only data-dir env Paperclip actually
+            # reads (verified against server/src + Dockerfile default
+            # `/paperclip`). There is no separate PAPERCLIP_DATA_DIR.
+            - name: PAPERCLIP_HOME
+              value: /paperclip
+            - name: PAPERCLIP_INSTANCE_ID
+              value: simplidev
+            # Paperclip's deployment mode taxonomy is `local_trusted` or
+            # `authenticated` (NOT `production` - that silently falls back
+            # to `local_trusted`, which then refuses any non-loopback bind).
+            # `authenticated` makes Better Auth gate access, which is the
+            # whole point of having paperclip-secrets wired in.
+            - name: PAPERCLIP_DEPLOYMENT_MODE
+              value: authenticated
+            # No public Ingress for v1 - access is via kubectl port-forward.
+            - name: PAPERCLIP_DEPLOYMENT_EXPOSURE
+              value: private
+            # `lan` binds 0.0.0.0 so the K8s Service can route traffic into
+            # the container. (`loopback` would only accept traffic from
+            # inside the pod's own network namespace, breaking Service +
+            # port-forward.) The privateHostnameGuard middleware still
+            # restricts which Host headers are accepted.
+            - name: PAPERCLIP_BIND
+              value: lan
+            # localhost:3200 is the kftray-mapped local port on the operator's
+            # Mac. Listed explicitly so Better Auth's trustedOrigins includes
+            # http://localhost:3200 (deriveAuthTrustedOrigins iterates this
+            # list). The bare `localhost` entry covers privateHostnameGuard,
+            # which strips ports before matching.
+            #
+            # 3100 is intentionally NOT in this list — that port belongs to the
+            # local FinTorch Paperclip instance running on the same Mac. Keeping
+            # them on different ports avoids confusion.
+            - name: PAPERCLIP_ALLOWED_HOSTNAMES
+              value: "localhost:3200,localhost,127.0.0.1,paperclip.simplidev.svc.cluster.local"
+            - name: PAPERCLIP_PUBLIC_URL
+              value: "http://localhost:3200"
+          envFrom:
+            - secretRef:
+                name: paperclip-db
+            - secretRef:
+                name: paperclip-secrets
+            - configMapRef:
+                name: paperclip-llm-config
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 3100
+              httpHeaders:
+                - name: Host
+                  value: localhost
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 3100
+              httpHeaders:
+                - name: Host
+                  value: localhost
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 5
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          volumeMounts:
+            - name: paperclip-data
+              mountPath: /paperclip
+      volumes:
+        - name: paperclip-data
+          persistentVolumeClaim:
+            claimName: paperclip-data

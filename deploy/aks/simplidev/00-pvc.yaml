@@ -1,0 +1,22 @@
+# Persistent storage for Paperclip's /paperclip data dir.
+#
+# 20Gi RWO Azure Disk via the cluster's `default` StorageClass
+# (disk.csi.azure.com). Matches every other RWO PVC in the simplidev
+# namespace (paperclip-postgres, mission-control, sid-openclaw, droid).
+#
+# RWO is fine because the Deployment uses strategy: Recreate so only
+# one pod ever mounts this at a time.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: paperclip-data
+  namespace: simplidev
+  labels:
+    app: paperclip
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+  storageClassName: default
