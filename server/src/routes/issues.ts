@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
+import { extractGitShas, parseGitHubRepoUrl, resolveIssueRepoUrl, verifyShaInGitHub } from "../sha-verify.js";
 import type { Db } from "@paperclipai/db";
 import { issueExecutionDecisions } from "@paperclipai/db";
 import {
@@ -2114,6 +2115,31 @@ export function issueRoutes(
     if (assigneeWillChange && !transition.workflowControlledAssignment) {
       if (!isAgentReturningIssueToCreator) {
         await assertCanAssignTasks(req, existing.companyId);
+      }
+    }
+
+    // SHA verification: reject close-comments that claim unresolvable commits (FIN-744).
+    // Only enforce when an agent is closing a ticket (status→done) with a comment body
+    // that contains SHA-shaped strings, and the issue has a configured git repo.
+    const effectiveNewStatus = (updateFields.status ?? existing.status) as string;
+    if (req.actor.type === "agent" && commentBody && effectiveNewStatus === "done") {
+      const shas = extractGitShas(commentBody);
+      if (shas.length > 0) {
+        const repoUrl = await resolveIssueRepoUrl(existing, db);
+        if (repoUrl) {
+          const githubRepo = parseGitHubRepoUrl(repoUrl);
+          if (githubRepo) {
+            for (const sha of shas) {
+              const exists = await verifyShaInGitHub(sha, githubRepo.owner, githubRepo.repo);
+              if (!exists) {
+                res.status(422).json({
+                  error: `Cannot close — claimed commit ${sha} does not resolve in ${repoUrl}. Push the branch and re-post.`,
+                });
+                return;
+              }
+            }
+          }
+        }
       }
     }
 
